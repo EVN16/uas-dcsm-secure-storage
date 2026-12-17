@@ -1,0 +1,103 @@
+# RBAC least privilege: namespaced Role/RoleBinding only. No ClusterRole,
+# no ClusterRoleBinding, no cluster-admin, no wildcards, no access to Secrets.
+
+# --- Component roles: the only API permission is `get` on the component's own ConfigMap.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-config-reader
+  namespace: secure-storage
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["gateway-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-config-reader
+  namespace: secure-storage
+subjects:
+  - kind: ServiceAccount
+    name: gateway
+    namespace: secure-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-config-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: storage-primary-config-reader
+  namespace: secure-storage
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["storage-primary-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: storage-primary-config-reader
+  namespace: secure-storage
+subjects:
+  - kind: ServiceAccount
+    name: storage-primary
+    namespace: secure-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: storage-primary-config-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: storage-backup-config-reader
+  namespace: secure-storage
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["storage-backup-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: storage-backup-config-reader
+  namespace: secure-storage
+subjects:
+  - kind: ServiceAccount
+    name: storage-backup
+    namespace: secure-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: storage-backup-config-reader
+---
+# --- Auditor role: read-only visibility for monitoring and incident analysis.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: auditor-readonly
+  namespace: secure-storage
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: auditor-readonly
+  namespace: secure-storage
+subjects:
+  - kind: ServiceAccount
+    name: auditor
+    namespace: secure-storage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: auditor-readonly

@@ -1,0 +1,77 @@
+services:
+  backup:
+    build:
+      context: .
+      dockerfile: storage/Dockerfile
+    container_name: secure-storage-backup
+    restart: unless-stopped
+    environment:
+      - NODE_ROLE=backup
+      - STORAGE_PORT=50053
+      - STORAGE_BIND_HOST=0.0.0.0
+      - DATA_DIR=/app/data/backup
+    volumes:
+      - ./data/backup:/app/data/backup
+    networks:
+      secure-storage-network:
+        aliases:
+          - backup
+    expose:
+      - "50053"
+
+  primary:
+    build:
+      context: .
+      dockerfile: storage/Dockerfile
+    container_name: secure-storage-primary
+    restart: unless-stopped
+    environment:
+      - NODE_ROLE=primary
+      - STORAGE_PORT=50052
+      - STORAGE_BIND_HOST=0.0.0.0
+      - BACKUP_ADDRESS=backup:50053
+      - DATA_DIR=/app/data/primary
+    volumes:
+      - ./data/primary:/app/data/primary
+    depends_on:
+      - backup
+    networks:
+      secure-storage-network:
+        aliases:
+          - primary
+    expose:
+      - "50052"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: secure-storage-gateway
+    restart: unless-stopped
+    environment:
+      - GATEWAY_PORT=50051
+      - PRIMARY_ADDRESS=primary:50052
+      - BACKUP_ADDRESS=backup:50053
+      - "JWT_SECRET=${JWT_SECRET:?ERROR: JWT_SECRET harus diset sebelum menjalankan cluster}"
+      - CERTS_DIR=/app/certs
+      - AUDIT_LOG_FILE=/app/logs/audit.jsonl
+    volumes:
+      - ./certs/ca.crt:/app/certs/ca.crt:ro
+      - ./certs/gateway.crt:/app/certs/gateway.crt:ro
+      - ./certs/gateway.key:/app/certs/gateway.key:ro
+      - ./logs:/app/logs
+    depends_on:
+      - primary
+      - backup
+    networks:
+      secure-storage-network:
+        aliases:
+          - gateway
+    ports:
+      - "127.0.0.1:50051:50051"
+
+networks:
+  secure-storage-network:
+    name: secure-storage-network
+    driver: bridge
+

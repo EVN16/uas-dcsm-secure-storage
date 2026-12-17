@@ -1,0 +1,93 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Environment variables
+.env
+
+# IDEs, AI assistants & local indexes
+.idea/
+.vscode/
+.codegraph/
+.agent/
+.agents/
+.skills/
+.antigravity/
+.gemini/
+.claude/
+.cursor/
+.windsurf/
+plan_*.md
+task.md
+implementation_plan.md
+walkthrough.md
+codegraph_explore.json
+output.txt
+
+# Logs & Audit
+*.log
+logs/*.jsonl
+!logs/.gitkeep
+
+# Runtime data (file storage, staging, catalog)
+data/*/files/*
+!data/*/files/.gitkeep
+data/*/.staging/*
+!data/*/.staging/.gitkeep
+data/primary/metadata.json
+data/backup/metadata.json
+!data/primary/.gitkeep
+!data/backup/.gitkeep
+
+# Certificates & keys (private keys never committed; public .crt allowed)
+certs/*.key
+certs/*.pem
+!certs/*.crt
+!certs/.gitkeep
+
+# Kubernetes Secrets: only the placeholder template is tracked
+k8s/secrets/*
+!k8s/secrets/secret.example.yaml
+*.secret.yaml
+
+# Media (kept outside the repository)
+*.mp4
+*.png
+
+# Pytest & tests
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Temporary & OS files
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp

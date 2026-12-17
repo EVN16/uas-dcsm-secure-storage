@@ -1,0 +1,109 @@
+syntax = "proto3";
+
+package storage;
+
+service SecureFileService {
+    rpc Ping(PingRequest) returns (PingResponse);
+    rpc Upload(UploadRequest) returns (UploadResponse);
+    rpc Download(DownloadRequest) returns (DownloadResponse);
+    rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+    rpc Delete(DeleteRequest) returns (DeleteResponse);
+    rpc GetFileMetadata(GetFileMetadataRequest) returns (GetFileMetadataResponse);
+
+    // Internal replication RPCs
+    rpc ReplicateFile(ReplicateFileRequest) returns (ReplicateFileResponse);
+    rpc ReplicateDelete(ReplicateDeleteRequest) returns (ReplicateDeleteResponse);
+}
+
+message PingRequest {
+    string message = 1;
+}
+
+message PingResponse {
+    bool success = 1;
+    string message = 2;
+    string node = 3;
+}
+
+message FileMetadata {
+    string file_id = 1;
+    string filename = 2;
+    string owner = 3;
+    string classification = 4;
+    string sha256 = 5;
+    int64 size = 6;
+    string created_at = 7;
+}
+
+message UploadRequest {
+    string filename = 1;
+    bytes content = 2;
+    string owner = 3;
+    string classification = 4;
+}
+
+message UploadResponse {
+    bool success = 1;
+    string message = 2;
+    FileMetadata metadata = 3;
+}
+
+message DownloadRequest {
+    string filename = 1;
+    string expected_file_id = 2;  // F02: bind authorization to specific file identity
+}
+
+message DownloadResponse {
+    bool success = 1;
+    string message = 2;
+    bytes content = 3;
+    FileMetadata metadata = 4;
+}
+
+message ListFilesRequest {
+}
+
+message ListFilesResponse {
+    repeated FileMetadata files = 1;
+}
+
+message DeleteRequest {
+    string filename = 1;
+    string expected_file_id = 2;  // F03: bind ownership check to specific file identity
+}
+
+message DeleteResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message ReplicateFileRequest {
+    string filename = 1;
+    bytes content = 2;
+    FileMetadata metadata = 3;
+}
+
+message ReplicateFileResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message ReplicateDeleteRequest {
+    string filename = 1;
+}
+
+message ReplicateDeleteResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message GetFileMetadataRequest {
+    string filename = 1;
+}
+
+message GetFileMetadataResponse {
+    bool success = 1;
+    string message = 2;
+    FileMetadata metadata = 3;
+}
+

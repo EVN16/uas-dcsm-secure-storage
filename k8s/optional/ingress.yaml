@@ -1,0 +1,25 @@
+# OPTIONAL. Requires ingress-nginx with `--enable-ssl-passthrough`. TLS is not terminated at
+# the ingress: the gRPC mTLS session runs end-to-end client <-> gateway, so client
+# certificate verification stays in the gateway.
+# Apply explicitly:  kubectl apply -f k8s/optional/ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: secure-storage
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-passthrough: "true"
+    nginx.ingress.kubernetes.io/backend-protocol: "GRPCS"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: storage.lab.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 50051

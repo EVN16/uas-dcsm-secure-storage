@@ -1,0 +1,183 @@
+# Zero-trust network model: default deny, then explicit allow-lists.
+#   client pods  -> gateway :50051
+#   gateway      -> primary :50052   (writes + reads)
+#   gateway      -> backup  :50053   (read failover only, TC05)
+#   primary      -> backup  :50053   (synchronous replication)
+# Everything else (including pod -> primary/backup from any other pod) is denied.
+# Enforcement requires a CNI that implements NetworkPolicy (Calico, Cilium, ...).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: secure-storage
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: secure-storage
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["gateway", "storage-primary"]
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-egress-to-gateway
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      secure-storage/role: client
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 50051
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-ingress-from-clients
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # Only pods that carry the client label, or the ingress controller namespace.
+        - podSelector:
+            matchLabels:
+              secure-storage/role: client
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 50051
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-egress-to-storage
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: storage-primary
+      ports:
+        - protocol: TCP
+          port: 50052
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: storage-backup
+      ports:
+        - protocol: TCP
+          port: 50053
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: primary-ingress-from-gateway
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: storage-primary
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 50052
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: primary-egress-to-backup
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: storage-primary
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: storage-backup
+      ports:
+        - protocol: TCP
+          port: 50053
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-ingress-from-primary-and-gateway
+  namespace: secure-storage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: storage-backup
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: storage-primary
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 50053

@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: secure-storage
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway
+  ports:
+    - name: grpc-mtls
+      port: 50051
+      targetPort: 50051
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: secure-storage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: secure-storage
+    spec:
+      serviceAccountName: gateway
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: secure-storage
+      containers:
+        - name: gateway
+          image: secure-storage/gateway:uas
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: gateway-config
+          env:
+            # Credential comes from a Secret, never inline (see k8s/secrets/secret.example.yaml).
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: gateway-jwt
+                  key: JWT_SECRET
+          ports:
+            - name: grpc-mtls
+              containerPort: 50051
+          readinessProbe:
+            tcpSocket:
+              port: grpc-mtls
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: grpc-mtls
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: mtls
+              mountPath: /app/certs
+              readOnly: true
+            - name: audit-log
+              mountPath: /app/logs
+            - name: tmp
+              mountPath: /tmp
+        # Streams the JSONL audit log to stdout so `kubectl logs` and any cluster
+        # log collector receive it (observability signal #2 next to pod logs/events).
+        - name: audit-tail
+          image: busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command: ["tail", "-n", "+1", "-F", "/app/logs/audit.jsonl"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: audit-log
+              mountPath: /app/logs
+              readOnly: true
+      volumes:
+        - name: mtls
+          secret:
+            secretName: gateway-mtls
+            # Secret volumes ignore fsGroup and remain root:root; 0444 lets UID 10001 read certs read-only.
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: gateway.crt
+                path: gateway.crt
+              - key: gateway.key
+                path: gateway.key
+        - name: audit-log
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

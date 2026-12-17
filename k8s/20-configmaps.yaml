@@ -1,0 +1,59 @@
+# Non-sensitive runtime configuration only. Credentials live in Secrets (see k8s/secrets/).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: secure-storage
+data:
+  GATEWAY_PORT: "50051"
+  PRIMARY_ADDRESS: "storage-primary:50052"
+  BACKUP_ADDRESS: "storage-backup:50053"
+  # Use glibc getaddrinfo so gRPC avoids c-ares IPv6 search-path stalls in IPv4-only clusters.
+  GRPC_DNS_RESOLVER: "native"
+  CERTS_DIR: "/app/certs"
+  AUDIT_LOG_FILE: "/app/logs/audit.jsonl"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  HOME: "/tmp"
+  TMPDIR: "/tmp"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-primary-config
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: storage-primary
+    app.kubernetes.io/part-of: secure-storage
+data:
+  NODE_ROLE: "primary"
+  STORAGE_PORT: "50052"
+  STORAGE_BIND_HOST: "0.0.0.0"
+  DATA_DIR: "/app/data/primary"
+  BACKUP_ADDRESS: "storage-backup:50053"
+  GRPC_DNS_RESOLVER: "native"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  HOME: "/tmp"
+  TMPDIR: "/tmp"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-backup-config
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: storage-backup
+    app.kubernetes.io/part-of: secure-storage
+data:
+  NODE_ROLE: "backup"
+  STORAGE_PORT: "50053"
+  STORAGE_BIND_HOST: "0.0.0.0"
+  DATA_DIR: "/app/data/backup"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  HOME: "/tmp"
+  TMPDIR: "/tmp"

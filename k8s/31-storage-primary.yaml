@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage-primary
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: storage-primary
+    app.kubernetes.io/part-of: secure-storage
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: storage-primary
+  ports:
+    - name: grpc
+      port: 50052
+      targetPort: 50052
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: storage-primary
+  namespace: secure-storage
+  labels:
+    app.kubernetes.io/name: storage-primary
+    app.kubernetes.io/part-of: secure-storage
+spec:
+  serviceName: storage-primary
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: storage-primary
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: storage-primary
+        app.kubernetes.io/part-of: secure-storage
+    spec:
+      serviceAccountName: storage-primary
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: secure-storage
+      containers:
+        - name: storage
+          image: secure-storage/storage:uas
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: storage-primary-config
+          ports:
+            - name: grpc
+              containerPort: 50052
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /app/data/primary
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: storage-primary
+          app.kubernetes.io/part-of: secure-storage
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

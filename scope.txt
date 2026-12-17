@@ -1,0 +1,81 @@
+SCOPE BATASAN JARINGAN LAB - UAS DCSM
+Secure Distributed File Storage di Kubernetes (Namespace: secure-storage)
+===========================================================================
+
+PERNYATAAN FORMAL BATASAN JARINGAN
+----------------------------------
+1. Seluruh infrastruktur kluster Kubernetes, komunikasi antar-komponen, serta
+   seluruh skenario pengujian keamanan (NetworkPolicy TC07, RBAC TC08,
+   verifikasi mTLS/SHA-256, dan simulasi insiden INC-01) dijalankan HANYA
+   pada kluster lab single-node lokal milik Kelompok H-1.
+2. TIDAK ADA port kluster maupun port layanan aplikasi (8443/6443 kube-apiserver,
+   10250/tcp kubelet, CNI Calico overlay, maupun gateway 50051/tcp) yang dibuka,
+   diekspos, atau dipublikasikan ke jaringan kampus maupun internet publik.
+3. Seluruh Service di namespace `secure-storage` bertipe `ClusterIP` (tanpa
+   `NodePort`/`LoadBalancer` publik) dan klien hanya terhubung melalui
+   `kubectl port-forward` pada loopback lokal `127.0.0.1:50051` dengan mTLS.
+4. Kelompok tidak melakukan pemindaian, probing, atau uji penetrasi ke
+   host, layanan, atau jaringan pihak ketiga mana pun.
+
+IDENTITAS KELOMPOK & KLUSTER
+----------------------------
+Kelompok / KP         : Kelompok H-1 / KP A
+Anggota (Nama / NRP)  : Evan Anggie (160421015, Kelompok H-1)
+Tanggal Pengisian     : 2026-12-15
+Jalur Cluster         : Minikube v1.37.0 (driver Docker, WSL2) + CNI Calico (single-node lokal)
+Versi Kubernetes      : v1.37.0 (containerd://2.3.4, Debian GNU/Linux 12, WSL2 amd64)
+CNI (NetworkPolicy)   : Calico (menegakkan NetworkPolicy, terverifikasi TC07: PASS)
+Bonus Multisite (4.4) : TIDAK DIKLAIM (single-node lokal: Distinct nodes hosting workloads: 1 (minikube))
+
+1. TOPOLOGI NODE LAB (PRIVATE ONLY - SINGLE-NODE LOKAL)
+-------------------------------------------------------
+| Nama Node | Peran         | Lingkungan / Host             | IP Lab (RFC1918) | Subnet Docker Lokal |
+|-----------|---------------|-------------------------------|------------------|---------------------|
+| minikube  | control-plane | Minikube Docker driver (WSL2) | 192.168.49.2     | 192.168.49.0/24     |
+
+Catatan Topologi:
+- Kluster berjalan pada 1 node lokal (single-node) di atas jaringan Docker privat WSL2.
+- Seluruh 3 komponen aplikasi (`gateway`, `storage-primary`, `storage-backup`) berjalan
+  pada node `minikube` (`Distinct nodes hosting workloads: 1 (minikube)`).
+- Tidak ada node worker tambahan di mesin lain; bonus multisite Bagian 4.4 tidak diklaim.
+
+2. BATAS ALAMAT & ISOLASI JARINGAN LOKAL
+----------------------------------------
+- Rentang IP Node Lokal (RFC1918) : 192.168.49.0/24 (node `minikube`: 192.168.49.2, Docker bridge privat)
+- Pod CIDR / Service CIDR         : 10.244.0.0/16 (Pod IP teramati: 10.244.120.78, .87, .90) / 10.96.0.0/12 (ClusterIP: 10.96.213.172, 10.99.2.61, 10.110.103.46)
+- Jalur Enkripsi Antar-Node       : Tidak berlaku (single-node lokal pada 1 host WSL2; tidak ada trafik antar-mesin). Apabila dikembangkan ke >= 2 mesin lintas subnet, wajib melalui WireGuard atau SSH tunnel.
+- Endpoint Akses Klien ke Gateway : 127.0.0.1:50051 via `kubectl port-forward -n secure-storage svc/gateway 50051:50051` (mTLS end-to-end)
+
+3. MATRIKS PORT KLUSTER (HANYA INTERNAL LAB LOKAL)
+--------------------------------------------------
+| Port / Protokol      | Layanan                      | Sumber Diizinkan           | Ekspos Publik/Kampus |
+|----------------------|------------------------------|----------------------------|----------------------|
+| 8443/tcp (apiserver) | kube-apiserver (Minikube)    | Host lokal (127.0.0.1)     | TIDAK (loopback/priv)|
+| 10250/tcp            | kubelet API                  | Internal node 192.168.49.2 | TIDAK (privat Docker)|
+| 4789/udp, 179/tcp    | Calico CNI (internal node)   | Internal node 192.168.49.2 | TIDAK (single-node)  |
+| 50051/tcp            | gateway (ClusterIP internal) | port-forward 127.0.0.1     | TIDAK (ClusterIP)    |
+| 50052/tcp, 50053/tcp | storage-primary & backup     | Pod gateway/primary saja   | TIDAK (ClusterIP+NP) |
+
+Verifikasi Isolasi Port (tidak terbuka ke jaringan kampus/publik):
+- Status  : TERVERIFIKASI (2026-12-15; bukti di docs/bukti_uas/20261215-113931_all/01_status.log)
+- Catatan : Seluruh Service di namespace `secure-storage` bertipe `ClusterIP` (EXTERNAL-IP `<none>`),
+            tidak ada `NodePort` maupun `LoadBalancer` publik, dan node `192.168.49.2` hanya dapat
+            dijangkau dari host Docker/WSL2 lokal.
+
+4. STATUS BONUS KLUSTER MULTISITE (BAGIAN 4.4)
+----------------------------------------------
+Status Klaim Bonus Multisite : TIDAK DIKLAIM (single-node lokal `minikube`, 192.168.49.2)
+Folder Bukti Kluster Aktual  : docs/bukti_uas/20261215-113931_all/
+
+Hasil Verifikasi `.\k8s\scripts\demo-runner.ps1 -Step all`:
+[ ] kubectl get nodes -o wide (>= 2 node beda mesin)  -> TIDAK (1 node lokal `minikube`, 192.168.49.2)
+[ ] Sebaran pod lintas node berbeda                   -> TIDAK (Distinct nodes hosting workloads: 1 (minikube))
+[x] k8s/scripts/test-tc07-networkpolicy.ps1           -> PASS (6/6 probe NetworkPolicy Calico)
+[x] k8s/scripts/test-tc08-rbac.ps1                    -> PASS (RBAC least privilege, 0 ClusterRoleBinding)
+[x] Verifikasi unduhan berkas dengan SHA-256 valid    -> PASS (demo_verify_20261215114004.txt)
+[x] Simulasi insiden INC-01 & pemulihan SHA-256       -> PASS (MTTR=+41s, inc_before_20261215114010.txt)
+
+5. PERSETUJUAN TIM
+------------------
+Disusun oleh      : Evan Anggie (160421015, Kelompok H-1)
+Diverifikasi oleh : Evan Anggie (160421015, Kelompok H-1)
