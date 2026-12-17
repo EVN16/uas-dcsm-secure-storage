@@ -1,491 +1,241 @@
-# Secure Distributed File Storage System
+# Secure Distributed File Storage System pada Kubernetes
 
-Sistem penyimpanan file terdistribusi yang aman (*Secure Distributed File Storage System*) berbasis microservices yang mengimplementasikan arsitektur keamanan tingkat lanjut: **Mutual TLS (mTLS)**, **JWT Authentication**, **Role-Based Access Control (RBAC)**, **Mandatory Access Control (Bell-LaPadula)**, **SHA-256 Integrity Verification**, **Synchronous Primary–Backup Replication**, **Automatic Read Failover**, dan **Docker Compose Deployment**.
+Proyek Ujian Akhir Semester (UAS) mata kuliah **Distributed Computing Security Model (1604C49G — 3 SKS)**, Universitas Surabaya. Proyek ini melanjutkan sistem *Secure Distributed File Storage System* dari tahap UTS (Docker Compose satu mesin) menjadi layanan yang berjalan secara aman dan operasional (*secure in operation*) di atas kluster Kubernetes, lengkap dengan kontrol keamanan cloud-native, pengujian otomatis, logging terstruktur, dan prosedur respons insiden.
 
-Proyek ini dibangun berdasarkan spesifikasi tunggal pada [TAHAP_1_ARSITEKTUR_SECURE_STORAGE.md](docs/TAHAP_1_ARSITEKTUR_SECURE_STORAGE.md).
+## Identitas Proyek
 
-> **UAS (Kubernetes):** sistem UTS yang sama kini di-deploy ke Kubernetes dengan kontrol keamanan kelas cloud. Lihat [bagian 11–15](#11-arsitektur-uas-di-kubernetes) dan [docs/ARSITEKTUR_KUBERNETES_UAS.md](docs/ARSITEKTUR_KUBERNETES_UAS.md). Logika penyimpanan UTS tidak diubah.
->
-> **Identitas UAS:** KP **A** | Kelompok **H-1** | Penyusun / Anggota: **Evan Anggie (`160421015`, Kelompok H-1)**
+| Atribut | Keterangan |
+| :--- | :--- |
+| Mata Kuliah | Distributed Computing Security Model (1604C49G) — 3 SKS |
+| Kelas Paralel (KP) / Kelompok | A / H-1 |
+| Penyusun / NRP | Evan Anggie / 160421015 |
+| Program Studi / Fakultas | Teknik Informatika / Fakultas Teknik, Universitas Surabaya |
+| Platform Kluster Aktual | Minikube v1.37.0 (driver Docker, WSL2) + Calico CNI (Single-Node) |
+| Status Bonus Multisite | Tidak diklaim (berjalan pada 1 node lokal) |
 
----
+## Cakupan & Kontinuitas dengan UTS
 
-## 1. Arsitektur Sistem
+Logika keamanan dan penyimpanan inti hasil UTS pada direktori `gateway/` dan `storage/` dipertahankan tanpa perubahan semantik, termasuk kedua `Dockerfile`:
 
-```text
-                          gRPC + mTLS + JWT
-┌────────────────┐      ────────────────────────►
-│   Python CLI   │
-│     Client     │
-└───────┬────────┘
-        │
-        ▼
-┌────────────────────────────────────┐
-│             API GATEWAY            │
-│             (Port 50051)           │
-│  - mTLS Enforcement (X.509)        │
-│  - JWT Signature & Expiry Check    │
-│  - RBAC (user vs admin)            │
-│  - Bell-LaPadula (No Read Up)      │
-│  - List Metadata Filtering         │
-│  - Thread-Safe JSONL Audit Logger  │
-│  - Read Failover Handler           │
-└──────────────┬─────────────────────┘
-               │ internal gRPC
-               │
-      ┌────────┴─────────┐
-      ▼                  ▼
-┌───────────────┐   ┌───────────────┐
-│    PRIMARY    │   │    BACKUP     │
-│    STORAGE    │──►│    STORAGE    │
-│  (Port 50052) │   │  (Port 50053) │
-│               │   │               │
-│ - Local Store │   │ - Replica     │
-│ - metadata    │   │ - metadata    │
-│ - SHA-256     │   │ - SHA-256     │
-└──────┬────────┘   └──────┬────────┘
-       │                   │
-       ▼                   ▼
- data/primary/       data/backup/
-```
+- **Mutual TLS (mTLS) dua arah** dengan validasi sertifikat klien (`require_client_auth=True`) dan Subject Alternative Names (SAN) untuk nama service internal kluster.
+- **Autentikasi JWT *fail-closed*** dengan penolakan otomatis apabila tanda tangan tidak valid.
+- **Otorisasi RBAC dan Bell-LaPadula** (*No Read Up / No Write Down*) berdasarkan level klasifikasi dokumen.
+- **Verifikasi integritas SHA-256** pada proses staging unggahan, replikasi, dan unduhan; ketidaksesuaian hash memicu `DATA_LOSS` secara *fail-closed* tanpa failover ke salinan backup.
+- **Replikasi sinkron Primary ke Backup** dengan *rollback* lokal otomatis apabila Backup tidak tersedia (`UNAVAILABLE`).
+- ***Read failover* terbatas** ke Backup hanya saat node Primary mengalami gangguan ketersediaan (`UNAVAILABLE`).
 
-### Prinsip Utama
-1. **Gateway sebagai Security Enforcement Point**: Klien *hanya* dapat berkomunikasi dengan API Gateway. Klien tidak diizinkan mengakses storage secara langsung pada sistem final.
-2. **Satu Codebase Storage**: Primary dan Backup menggunakan source code yang sama di modul `storage/`, dibedakan hanya melalui environment variable (`NODE_ROLE=primary` vs `NODE_ROLE=backup`).
-3. **Synchronous Replication**: Operasi upload baru dinyatakan sukses setelah replika diakui (ACK) oleh node Backup. Jika replikasi gagal, Primary melakukan rollback otomatis.
-4. **Fail-Closed Integrity**: Perubahan byte file secara manual di storage memicu error `DATA_LOSS` dan file tidak dikirim ke klien. Failover **tidak** dipicu saat tampering terdeteksi (membuktikan proteksi integritas).
+## Arsitektur Sistem & Spesifikasi Kluster
 
----
+Sistem terdiri dari 3 komponen layanan aktif di dalam namespace `secure-storage` (Pod Security Admission: `enforce=restricted`, `audit=restricted`, `warn=restricted`), ditambah 1 `ServiceAccount` khusus auditor:
 
-## 2. Struktur Direktori
+| Komponen | Workload Kubernetes | Service & Port | ServiceAccount | Penyimpanan & Image |
+| :--- | :--- | :--- | :--- | :--- |
+| API Gateway | `Deployment/gateway` (container `gateway` + sidecar `audit-tail`) | `ClusterIP` `50051/TCP` | `gateway` | `emptyDir` (`/app/logs`, `/tmp`); `secure-storage/gateway:uas`, `busybox:1.36.1` |
+| Storage Primary | `StatefulSet/storage-primary` | `ClusterIP` `50052/TCP` | `storage-primary` | PVC `data-storage-primary-0` (`1Gi`, `RWO`); `secure-storage/storage:uas` |
+| Storage Backup | `StatefulSet/storage-backup` | `ClusterIP` `50053/TCP` | `storage-backup` | PVC `data-storage-backup-0` (`1Gi`, `RWO`); `secure-storage/storage:uas` |
+| Auditor | — | — | `auditor` | Akses read-only `pods/log` dan `events` (tanpa akses `Secret`) |
+
+**Lingkungan Uji Aktual:**
+- Kubernetes: Minikube `v1.37.0` (`containerd://2.3.4`, `Debian GNU/Linux 12 (bookworm)`, IP node `192.168.49.2`)
+- Runtime: Docker Engine `v29.10.1` (driver Docker di atas WSL2)
+- CNI Plugin: Calico (`--cni=calico`) untuk penegakan nyata `NetworkPolicy`
+- CIDR Lab: Node `192.168.49.0/24`, Pod `10.244.0.0/16`, Service `10.96.0.0/12` (seluruh layanan bertipe `ClusterIP`, 0 port dibuka ke jaringan kampus atau publik)
+- Jumlah manifest: 35 resource dari 10 berkas YAML buatan sendiri di direktori `k8s/` (valid terhadap skema Kubernetes v1.37)
+
+## 5 Kontrol Keamanan Cloud-Native
+
+1. **RBAC *Least Privilege*:** Empat `ServiceAccount` khusus (`gateway`, `storage-primary`, `storage-backup`, `auditor`) dengan `automountServiceAccountToken: false`. Setiap akun hanya memiliki `Role` dan `RoleBinding` lingkup namespace `secure-storage` dengan `resourceNames` spesifik. Tidak terdapat `ClusterRole`, `ClusterRoleBinding`/`cluster-admin`, wildcard `*`, maupun akses ke `Secret`.
+2. **Segmentasi Jaringan (`NetworkPolicy`):** Delapan kebijakan di `k8s/40-networkpolicies.yaml` menerapkan `default-deny-all` ditambah *allow-list* minimal: DNS (`UDP/TCP 53` ke `kube-dns`), akses klien sah ke `gateway:50051`, `gateway` ke `storage-primary:50052` dan `storage-backup:50053` (*read failover*), serta `storage-primary` ke `storage-backup:50053` (replikasi). Akses langsung dari pod liar maupun pod client ke node storage diblokir oleh Calico.
+3. **Manajemen `Secret` & Kredensial:** Empat `Secret` bertipe `Opaque` (`gateway-jwt`, `gateway-mtls`, `storage-primary-mtls`, `storage-backup-mtls`) dibuat saat deployment tanpa disimpan di repositori Git. `JWT_SECRET` disuntikkan melalui `secretKeyRef`, dan volume sertifikat di-mount *read-only* dengan `defaultMode: 0444`.
+4. **Hardening `securityContext` & PSA `restricted`:** Seluruh 4 container berjalan dengan `runAsNonRoot: true`, `runAsUser: 10001`, `fsGroup: 10001`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, serta penetapan `resources.requests` dan `resources.limits`.
+5. **Observability & Audit Logging Terstruktur:** Layanan gateway menulis log JSONL (`/app/logs/audit.jsonl`) yang memuat field `timestamp`, `username`, `action`, `resource`, `classification`, `result` (`ALLOW`/`DENY`/`ERROR`), dan `reason` (opsional). Sidecar `audit-tail` mengalirkan log tersebut secara real-time ke stdout dan dikorelasikan dengan `kubectl get events -n secure-storage`.
+
+## Struktur Repositori Source Code
+
+Repositori Git hanya menyimpan kode sumber, manifest Kubernetes, skrip otomasi/uji, dan konfigurasi. Berkas deliverable non-kode (dokumen PDF, video demo, slide presentasi, dan arsip log runtime) dikelola terpisah di paket pengumpulan LMS dan penyimpanan dokumentasi tim.
 
 ```text
-UASDCSM/
-├── client/
-│   ├── __init__.py
-│   ├── client.py             # CLI Client (Upload, Download, List, Delete, Ping)
-│   └── config.py             # Konfigurasi endpoint dan port aman (59070-59072)
-├── gateway/
-│   ├── __init__.py
-│   ├── server.py             # API Gateway, mTLS, routing, failover
-│   ├── auth.py               # Otentikasi JWT dan demo user
-│   ├── security.py           # RBAC & Bell-LaPadula MAC
-│   ├── audit.py              # Thread-safe JSONL audit logger
-│   └── Dockerfile            # Dockerfile Gateway
-├── storage/
-│   ├── __init__.py
-│   ├── server.py             # Storage gRPC server (Primary/Backup)
-│   ├── storage_manager.py    # File I/O, SHA-256, path traversal defense
-│   ├── replication.py        # Klien replikasi synchronous ke Backup
-│   └── Dockerfile            # Dockerfile Storage
-├── proto/
-│   ├── storage.proto         # Definisi interface Protocol Buffers
-│   ├── storage_pb2.py        # Kompilasi message Python
-│   └── storage_pb2_grpc.py   # Kompilasi gRPC service stub
-├── certs/                    # Sertifikat publik X.509 mTLS (*.crt; *.key dibuat saat runtime)
-├── data/
-│   ├── primary/              # Direktori runtime files/ & .staging/ Primary
-│   └── backup/               # Direktori runtime files/ & .staging/ Backup
-├── logs/                     # Direktori runtime audit.jsonl
+.
+├── client/                  # Python CLI client (mTLS + JWT)
+├── gateway/                 # API Gateway gRPC, autentikasi, BLP, audit JSONL, Dockerfile
+├── storage/                 # Storage Primary/Backup, replikasi, SHA-256, Dockerfile
+├── proto/                   # Definisi storage.proto & kode stub gRPC hasil generate
+├── certs/                   # Sertifikat publik (*.crt); file private key (*.key) diabaikan Git
+├── data/                    # Placeholder direktori runtime primary & backup (.gitkeep)
+├── logs/                    # Placeholder direktori audit log lokal (.gitkeep)
 ├── scripts/
-│   ├── generate_proto.py     # Skrip kompilasi Protobuf
-│   ├── generate_certs.py     # Skrip generator sertifikat mTLS + SAN DNS kluster
-│   ├── generate_token.py     # Generator token JWT untuk pengujian
-│   ├── generate_uas_pptx.py  # Generator otomatis deck 10 slide D5_Slides_UAS.pptx
-│   └── package-submission.ps1# Pengemas arsip final ZIP (anti bocor rahasia)
+│   ├── generate_certs.py    # Generator sertifikat CA, server (dengan SAN kluster), dan client
+│   ├── generate_proto.py    # Generator kode gRPC dari proto/storage.proto
+│   ├── generate_token.py    # Generator token JWT untuk pengujian CLI
+│   ├── generate_uas_pptx.py # Generator slide presentasi D5
+│   └── package-submission.ps1 # Pengemas arsip ZIP final LMS beserta filter keamanan
 ├── tests/
-│   ├── conftest.py           # Fixture environment, port aman 59070-59072 & sertifikat
-│   ├── test_system.py        # Pengujian otomatis TC-01 s.d. TC-06
-│   └── test_k8s_manifests.py # Pemeriksaan statik manifest, securityContext & SAN (TC09)
-├── k8s/                      # Manifest Kubernetes UAS + skrip otomasi (lihat k8s/README.md)
-│   ├── 00..40-*.yaml         # Namespace, SA, RBAC, ConfigMap, Workload, NetworkPolicy
-│   ├── secrets/              # secret.example.yaml (template, tanpa kredensial)
-│   ├── optional/             # ingress.yaml (SSL passthrough)
-│   └── scripts/              # preflight-check, demo-runner, audit-manifests, deploy, uji, drill
-├── deliverables/             # Paket deliverables UAS D1-D5
-│   ├── D1_Design_Security_Document/  # D1_Design_Security_Document.pdf (<= 8 hal) & DRAFT_D1_DESIGN_SECURITY.md
-│   ├── D3_Incident_Response_Report/  # D3_Incident_Response_Report.pdf (<= 6 hal) & DRAFT_D3_INCIDENT_RESPONSE.md
-│   ├── D4_Video_Demo/                # DEMO.mp4 (video demo <= 10 menit)
-│   └── D5_Slides/                    # D5_Slides_UAS.pptx (10 slide) & OUTLINE_SLIDE_8_12.md
-├── docs/                     # Dokumentasi teknis inti & bukti kluster
-│   ├── ARSITEKTUR_KUBERNETES_UAS.md         # Desain arsitektur & threat model Kubernetes UAS
-│   ├── TAHAP_1_ARSITEKTUR_SECURE_STORAGE.md # Spesifikasi arsitektur dasar UTS
-│   ├── MATRIKS_UJI_TC01_TC10.md             # Matriks pengujian TC01-TC10 (ID, Langkah, Ekspektasi)
-│   ├── RUNBOOK_INSIDEN.md                   # Runbook tanggap insiden INC-01..INC-03
-│   └── bukti_uas/                           # Bukti log kluster ber-timestamp (demo-runner & collect-evidence)
-├── scope.txt                 # Batas jaringan lab formal (bonus multisite)
-├── docker-compose.yml        # Orchestration cluster 3 service (baseline UTS)
-├── pytest.ini
-├── requirements.txt
-├── requirements-dev.txt      # + PyYAML & kubernetes-validate untuk uji manifest
+│   ├── conftest.py
+│   ├── test_k8s_manifests.py # Uji statik keamanan & kepatuhan manifest YAML
+│   └── test_system.py       # Uji fungsional & keamanan sistem (TC01–TC06)
+├── k8s/
+│   ├── 00-namespace.yaml
+│   ├── 10-serviceaccounts.yaml
+│   ├── 11-rbac.yaml
+│   ├── 20-configmaps.yaml
+│   ├── 30-storage-backup.yaml
+│   ├── 31-storage-primary.yaml
+│   ├── 32-gateway.yaml
+│   ├── 40-networkpolicies.yaml
+│   ├── optional/ingress.yaml
+│   ├── secrets/secret.example.yaml
+│   └── scripts/             # Skrip build, deploy, preflight, audit, uji TC07–TC08, drill & demo
+├── .dockerignore
 ├── .env.example
 ├── .gitignore
-├── .dockerignore
-└── README.md
+├── docker-compose.yml
+├── pytest.ini
+├── README.md
+├── requirements.txt
+├── requirements-dev.txt
+└── scope.txt                # Batasan ruang lingkup & topologi jaringan lab
 ```
 
----
+## Prasyarat
 
-## 3. Prasyarat & Instalasi
+- **Sistem operasi & terminal:** Windows dengan Windows PowerShell 5.1 (atau PowerShell 7).
+- **Docker Desktop** dengan backend WSL 2 aktif (status *Engine running*).
+- **`kubectl`** dan **`minikube`** (atau kluster Kubernetes lain yang mendukung penegakan `NetworkPolicy`, seperti Calico atau Cilium). Hindari CNI bawaan yang tidak memfilter `NetworkPolicy` (seperti `kindnet` atau CNI default Docker Desktop).
+- **Python 3.11+** dengan virtual environment (`.venv`) berisi paket dari `requirements.txt` dan `requirements-dev.txt`.
 
-### Prasyarat
-- Python 3.11+
-- Docker Desktop (opsional untuk deployment kontainer)
+## Cara Menjalankan Ulang dari Awal
 
-### Langkah Instalasi
-1. Clone atau buka direktori proyek:
-   ```bash
-   cd secure-storage   # atau path direktori proyek Anda
-   ```
-2. Buat virtual environment dan aktifkan:
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   ```
-3. Install dependencies:
-   ```powershell
-   pip install -r requirements.txt
-   ```
-4. Generate Protocol Buffers:
-   ```powershell
-   python scripts/generate_proto.py
-   ```
-5. Generate Sertifikat mTLS:
-   ```powershell
-   python scripts/generate_certs.py
-   ```
+Seluruh perintah berikut dijalankan dari direktori root proyek.
 
----
+### 1. Siapkan Virtual Environment & Sertifikat mTLS Lokal
 
-## 4. Model Keamanan
-
-### Model User Demo
-| Pengguna | Role | Clearance | Hak Baca (Download/List) | Hak Tulis (Upload) | Hak Hapus (Delete) |
-|---|---|---|---|---|---|
-| `alice` | `user` | `PUBLIC` | `PUBLIC` | `PUBLIC`, `CONFIDENTIAL`, `SECRET` | File milik sendiri |
-| `evan` | `user` | `CONFIDENTIAL` | `PUBLIC`, `CONFIDENTIAL` | `CONFIDENTIAL`, `SECRET` | File milik sendiri |
-| `charlie` | `user` | `SECRET` | `PUBLIC`, `CONFIDENTIAL`, `SECRET` | `SECRET` | File milik sendiri |
-| `admin` | `admin` | `SECRET` | Seluruh klasifikasi | `SECRET` | File siapa pun |
-
-### Aturan Bell-LaPadula (MAC)
-- **Simple Security Property (No Read Up)**: Clearance subjek adalah *plafon baca (read ceiling)*. Subjek dilarang membaca (*download/list*) objek dengan klasifikasi lebih tinggi (`PUBLIC (1) < CONFIDENTIAL (2) < SECRET (3)`). Contoh: Alice (`PUBLIC`) dilarang membaca file `CONFIDENTIAL` atau `SECRET`.
-- ***-Property (No Write Down)**: Clearance subjek adalah *dasar tulis (write floor)*. Subjek dilarang menulis/mengunggah file dengan klasifikasi lebih rendah dari clearance miliknya. Contoh: Charlie (`SECRET`) dilarang mengunggah file berkategori `PUBLIC` atau `CONFIDENTIAL` untuk mencegah kebocoran informasi dari level tinggi ke level rendah. Evan (`CONFIDENTIAL`) dilarang mengunggah file berkategori `PUBLIC`.
-
----
-
-## 5. Menjalankan Sistem Secara Lokal
-
-Buka 3 terminal terpisah:
-
-### Terminal 1 — Backup Storage (Port 50053)
-```powershell
-$env:NODE_ROLE="backup"
-$env:STORAGE_PORT="50053"
-.\.venv\Scripts\python -m storage.server
-```
-
-### Terminal 2 — Primary Storage (Port 50052)
-```powershell
-$env:NODE_ROLE="primary"
-$env:STORAGE_PORT="50052"
-$env:BACKUP_ADDRESS="localhost:50053"
-.\.venv\Scripts\python -m storage.server
-```
-
-### Terminal 3 — API Gateway (Port 50051)
-```powershell
-# Set JWT secret terlebih dahulu (wajib, fail-closed jika tidak diset)
-$env:JWT_SECRET="ganti_dengan_secret_aman_anda"
-$env:GATEWAY_PORT="50051"
-$env:PRIMARY_ADDRESS="localhost:50052"
-$env:BACKUP_ADDRESS="localhost:50053"
-.\.venv\Scripts\python -m gateway.server
-```
-
----
-
-## 6. Penggunaan Client CLI
-
-Client menggunakan koneksi aman **mTLS** ke Gateway (`localhost:50051`) dan memerlukan **JWT** terotentikasi. Sesuai perbaikan keamanan (F03), klien tidak melakukan auto-minting JWT; token diterbitkan secara terpisah oleh operator atau identitas tepercaya.
-
-### Penerbitan Token (Operator / Auth Utility)
-Token JWT harus diterbitkan menggunakan secret yang sama dengan yang diset pada Gateway:
-```powershell
-# Pastikan JWT_SECRET sama dengan yang diset pada Gateway
-$env:JWT_SECRET="ganti_dengan_secret_aman_anda"
-
-# Terbitkan token untuk Evan (CONFIDENTIAL)
-$env:JWT_TOKEN = (python -m scripts.generate_token evan)
-
-# Atau untuk Alice (PUBLIC)
-$env:JWT_TOKEN = (python -m scripts.generate_token alice)
-```
-*(Token juga dapat diteruskan langsung ke CLI menggunakan opsi `--token <TOKEN>`)*.
-
-### A. Ping Gateway
-Ping tidak memerlukan autentikasi JWT:
-```powershell
-python -m client.client ping
-```
-
-### B. Upload File
-```powershell
-# Evan (CONFIDENTIAL) mengunggah dokumen rahasia
-$env:JWT_TOKEN = (python -m scripts.generate_token evan)
-python -m client.client upload sample.txt CONFIDENTIAL --user evan
-```
-
-### C. List File
-```powershell
-# Alice (PUBLIC) hanya melihat file berkategori PUBLIC
-$env:JWT_TOKEN = (python -m scripts.generate_token alice)
-python -m client.client list --user alice
-
-# Evan (CONFIDENTIAL) melihat PUBLIC dan CONFIDENTIAL
-$env:JWT_TOKEN = (python -m scripts.generate_token evan)
-python -m client.client list --user evan
-
-# Charlie (SECRET) melihat seluruh file
-$env:JWT_TOKEN = (python -m scripts.generate_token charlie)
-python -m client.client list --user charlie
-```
-
-### D. Download File
-```powershell
-# Evan berhasil mengunduh file miliknya
-$env:JWT_TOKEN = (python -m scripts.generate_token evan)
-python -m client.client download sample.txt downloaded.txt --user evan
-
-# Alice mencoba mengunduh file CONFIDENTIAL (Ditolak: Bell-LaPadula: No Read Up)
-$env:JWT_TOKEN = (python -m scripts.generate_token alice)
-python -m client.client download sample.txt alice_out.txt --user alice
-```
-
-### E. Delete File
-```powershell
-# Alice mencoba menghapus file Evan (Ditolak oleh RBAC)
-$env:JWT_TOKEN = (python -m scripts.generate_token alice)
-python -m client.client delete sample.txt --user alice
-
-# Evan menghapus filenya sendiri (Berhasil)
-$env:JWT_TOKEN = (python -m scripts.generate_token evan)
-python -m client.client delete sample.txt --user evan
-
-# Admin dapat menghapus file siapa pun
-$env:JWT_TOKEN = (python -m scripts.generate_token admin)
-python -m client.client delete sample.txt --user admin
-```
-
----
-
-## 7. Menjalankan dengan Docker Compose
-
-### Jalankan Cluster
-```bash
-docker compose up --build -d
-```
-
-Periksa kontainer yang aktif:
-```bash
-docker compose ps
-```
-
-Periksa log cluster:
-```bash
-docker compose logs -f
-```
-
-### Demonstrasi Failover Kontainer (TC-05)
-1. Upload file melalui klien:
-   ```powershell
-   python -m client.client upload test.txt CONFIDENTIAL --user evan
-   ```
-2. Hentikan kontainer Primary:
-   ```bash
-   docker compose stop primary
-   ```
-3. Unduh file melalui Gateway (Gateway otomatis membaca dari Backup):
-   ```powershell
-   python -m client.client download test.txt recovered.txt --user evan
-   ```
-4. Nyalakan kembali Primary:
-   ```bash
-   docker compose start primary
-   ```
-
-### Hentikan Cluster
-```bash
-docker compose down
-```
-
----
-
-## 8. Menjalankan Automated Tests (TC-01 s.d. TC-06)
-
-> 📖 **Matriks Pengujian Lengkap**: Untuk langkah pengujian dan ekspektasi hasil setiap test case (`TC01`–`TC10`), silakan baca [MATRIKS_UJI_TC01_TC10.md](docs/MATRIKS_UJI_TC01_TC10.md).
-
-Jalankan seluruh test suite menggunakan `pytest`:
+Lewati langkah pembuatan `.venv` atau sertifikat jika keduanya sudah tersedia secara lokal. Karena berkas kunci privat (`*.key`) tidak disertakan di repositori Git, jalankan `generate_certs.py` setelah melakukan clone baru:
 
 ```powershell
-.\.venv\Scripts\pytest -v tests/test_system.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe scripts/generate_certs.py
 ```
 
-### Hasil Test Case Wajib:
-| Test Case | Deskripsi | Status |
-|---|---|---|
-| **TC-01** | Valid Upload & Synchronous Replication (Primary & Backup sinkron, audit ALLOW) | **PASSED** |
-| **TC-02** | Bell-LaPadula Denial (Alice `PUBLIC` ditolak download `SECRET`, audit DENY) | **PASSED** |
-| **TC-03** | SHA-256 Integrity Tampering Detection (DATA_LOSS returned, failover diblokir) | **PASSED** |
-| **TC-04** | mTLS Rejection (Client tanpa cert atau cert untrusted ditolak pada handshake) | **PASSED** |
-| **TC-05** | Primary Failover (Primary crash, download & list tetap sukses dari Backup) | **PASSED** |
-| **TC-06** | Docker Deployment Readiness (Sistem ready dalam 9.00 detik, batas < 180s) | **PASSED** |
-
-Jalankan seluruh pengujian sistem (6 test):
-```powershell
-.\.venv\Scripts\pytest -v tests/
-```
-
----
-
-## 9. Lokasi Penyimpanan Data & Audit Log
-
-- **Primary Data**: `data/primary/files/` dan `data/primary/metadata.json`
-- **Backup Data**: `data/backup/files/` dan `data/backup/metadata.json`
-- **Audit Log**: `logs/audit.jsonl` (format JSON Lines)
-  Contoh entri audit log:
-  ```json
-  {"timestamp": "2026-09-21T14:28:21.538730+00:00", "username": "charlie", "action": "UPLOAD", "resource": "classified_file.txt", "classification": "SECRET", "result": "ALLOW"}
-  {"timestamp": "2026-09-21T14:28:21.907407+00:00", "username": "alice", "action": "DOWNLOAD", "resource": "classified_file.txt", "classification": "SECRET", "result": "DENY", "reason": "Bell-LaPadula: No Read Up"}
-  ```
-
----
-
-## 10. Batasan & Catatan Arsitektur
-
-- **Degraded Read-Only Mode**: Ketika node Primary mati, sistem berada dalam status *read-only degraded mode*. Operasi baca (*Download* dan *List*) dilayani oleh Backup, sedangkan operasi tulis (*Upload* dan *Delete*) mengembalikan error `UNAVAILABLE`. Node Backup tidak dipromosikan otomatis menjadi Primary baru sesuai spesifikasi desain.
-- **MicroCloud Deployment**: Sesuai instruksi desain Tahap 1, deployment MicroCloud dialokasikan sebagai tahap bonus lanjutan (*next deployment*) dan tidak diimplementasikan pada scope dasar Tahap 2–10. Seluruh penamaan host telah menggunakan environment variable sehingga siap dipindahkan ke MicroCloud tanpa mengubah kode sumber.
-
-
----
-
-## 11. Arsitektur UAS di Kubernetes
-
-```text
-                      gRPC mTLS :50051
-  Client CLI  ───────────────────────────►  gateway (Deployment + sidecar audit-tail)
- (port-forward / Ingress passthrough)            │                    │
-                                      :50052     │                    │ :50053 (failover baca)
-                                                 ▼                    ▼
-                                      storage-primary ──────────► storage-backup
-                                      (StatefulSet+PVC)  :50053   (StatefulSet+PVC)
-                                                      replikasi sinkron
-```
-
-Namespace `secure-storage` memakai Pod Security `restricted` dan NetworkPolicy default-deny. Lima kontrol keamanan wajib:
-
-| Kontrol | Implementasi | Berkas |
-|---|---|---|
-| RBAC least privilege | SA per komponen, token API tidak di-mount, Role/RoleBinding namespaced, tanpa cluster-admin | `k8s/10-serviceaccounts.yaml`, `k8s/11-rbac.yaml` |
-| NetworkPolicy | client→gateway, gateway→primary, primary→backup, gateway→backup (failover baca), sisanya ditolak | `k8s/40-networkpolicies.yaml` |
-| Secret | `JWT_SECRET` dan sertifikat mTLS dari `Secret`; repo hanya menyimpan template | `k8s/secrets/secret.example.yaml` |
-| Hardening | `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, drop ALL capabilities, `resources` | `k8s/3*.yaml` |
-| Audit & observability | audit JSONL dialirkan ke stdout (sidecar), ditambah log pod dan event kluster | `k8s/32-gateway.yaml` |
-
-Detail desain, threat model, dan keputusan: [ARSITEKTUR_KUBERNETES_UAS.md](docs/ARSITEKTUR_KUBERNETES_UAS.md).
-
----
-
-## 12. Build, Pre-Flight & Deploy ke Kubernetes
-
-### Lingkungan Kluster Aktual Kelompok
-
-| Parameter | Nilai Aktual (`docs/bukti_uas/20261215-113931_all/`) |
-|---|---|
-| Jalur Cluster | **Minikube v1.37.0 (driver Docker, WSL2) + CNI Calico (single-node lokal)** |
-| Node & IP Lab | `minikube` (`control-plane`, `Ready`, `v1.37.0`, Internal-IP `192.168.49.2`, `containerd://2.3.4`) |
-| Status Bonus Multisite (Bagian 4.4) | **Tidak diklaim** karena berjalan pada 1 node lokal (`Distinct nodes hosting workloads: 1 (minikube)` pada `05_multisite.log`) |
-| Status Pengujian Kluster | **10/10 TC (TC01-TC10) PASS**; drill insiden `INC-01`: `MTTD=+34s`, `MTTR=+41s`, integritas SHA-256 `PASS` |
-
-Prasyarat: Docker, `kubectl`, Minikube v1.37.0 (driver Docker, WSL2) + CNI **Calico** (atau kluster Kubernetes lain yang menegakkan NetworkPolicy seperti Cilium), serta Python 3.11+ (`pip install -r requirements-dev.txt`).
+### 2. Jalankan Pengujian Lokal & Audit Manifest
 
 ```powershell
-# 1. Cek kesiapan Docker, kubectl, CNI NetworkPolicy, image & Secret
-.\k8s\scripts\preflight-check.ps1
+# Uji baseline UTS (TC01–TC05) dan validasi statik manifest YAML (TC09)
+.\.venv\Scripts\python.exe -B -m pytest -v tests/test_k8s_manifests.py tests/test_system.py -k "not tc06"
 
-# 2. Bangun image & muat ke Minikube (opsi lain: -Load kind, -Scan untuk Trivy)
-.\k8s\scripts\build-images.ps1 -Load minikube
+# Uji kesiapan deployment Docker Compose (TC06, batas < 180 detik)
+.\.venv\Scripts\python.exe -B -m pytest -v tests/test_system.py -k tc06
 
-# 3. Deploy: membuat Secret (JWT acak + sertifikat mTLS SAN kluster), apply manifest, tunggu rollout
+# Audit keamanan manifest YAML, Dockerfile, RBAC, dan kebersihan kredensial repo
+.\k8s\scripts\audit-manifests.ps1
+```
+
+### 3. Nyalakan Kluster Kubernetes dengan Calico CNI
+
+```powershell
+minikube start --driver=docker --cni=calico
+kubectl get nodes -o wide
+```
+
+### 4. Build Image, Deploy & Pre-Flight Check
+
+Jangan menjalankan `create-secrets.ps1` sebelum namespace dibuat; skrip `deploy.ps1` sudah otomatis membuat namespace `secure-storage` lalu memanggil `create-secrets.ps1` dan menerapkan seluruh manifest YAML:
+
+```powershell
+.\k8s\scripts\build-images.ps1 -Load minikube   # sesuaikan: minikube | kind | none
 .\k8s\scripts\deploy.ps1
+.\k8s\scripts\preflight-check.ps1
+```
 
-# 4. Akses gateway dari klien (mTLS tetap end-to-end)
+Pastikan keluaran `preflight-check.ps1` menunjukkan status `READY FOR LIVE DEMO` dengan Calico terdeteksi.
+
+### 5. Jalankan Verifikasi Kluster & Simulasi Insiden (`INC-01`)
+
+Jalankan seluruh tahapan demo secara berurutan (status pod, 5 kontrol keamanan, uji `TC07`–`TC09` + roundtrip SHA-256, drill insiden `INC-01`, dan pemeriksaan node multisite):
+
+```powershell
+.\k8s\scripts\demo-runner.ps1 -Step all
+```
+
+Untuk menjalankan per tahap atau skrip satuan:
+
+```powershell
+.\k8s\scripts\demo-runner.ps1 -Step status
+.\k8s\scripts\demo-runner.ps1 -Step controls
+.\k8s\scripts\demo-runner.ps1 -Step tests
+.\k8s\scripts\demo-runner.ps1 -Step incident
+.\k8s\scripts\demo-runner.ps1 -Step multisite
+
+# Atau panggil skrip pengujian secara langsung
+.\k8s\scripts\test-tc08-rbac.ps1
+.\k8s\scripts\test-tc07-networkpolicy.ps1
+.\k8s\scripts\incident-drill.ps1
+.\k8s\scripts\collect-evidence.ps1
+```
+
+Seluruh log bukti otomatis disimpan ke `docs/bukti_uas/` sesuai timestamp eksekusi.
+
+### 6. Akses Manual Gateway & Pemantauan Log
+
+```powershell
+# Buka jalur lokal menuju Service/gateway
 kubectl port-forward -n secure-storage svc/gateway 50051:50051
 
-# 5. Hapus seluruh deployment (termasuk PVC data)
+# Pantau audit log JSON terstruktur dari sidecar audit-tail
+kubectl logs -n secure-storage deploy/gateway -c audit-tail
+
+# Pantau Kubernetes events pada namespace
+kubectl get events -n secure-storage --sort-by=.lastTimestamp
+```
+
+### 7. Membersihkan Kluster & Mengemas Arsip Final LMS
+
+```powershell
+# Hapus seluruh resource namespace secure-storage jika pengujian sudah selesai
 .\k8s\scripts\teardown.ps1
-```
 
-Validasi manifest tanpa mengubah kluster: `kubectl apply --dry-run=client -f k8s/` atau `kubernetes-validate k8s/*.yaml`. Template Secret tersimpan di `k8s/secrets/secret.example.yaml` (tidak ikut `kubectl apply -f k8s/`). Opsional: `kubectl apply -f k8s/optional/ingress.yaml` (ingress-nginx `ssl-passthrough`).
-
----
-
-## 13. Otomasi Live Demo, Pengujian (TC01–TC10) & Pengemasan Arsip
-
-Matriks uji lengkap (kolom **ID**, **Langkah**, **Ekspektasi Hasil**): [MATRIKS_UJI_TC01_TC10.md](docs/MATRIKS_UJI_TC01_TC10.md).
-
-### A. Pengujian Otomatis Lokal & Audit Statik
-Default port uji pada `tests/conftest.py`, `tests/test_system.py`, `client/config.py`, dan `.env.example` telah dipindahkan ke rentang aman **`59070–59072`** (di luar *excluded TCP port range* Windows) sehingga `pytest` langsung lulus tanpa ubah port manual:
-
-```powershell
-pip install -r requirements-dev.txt
-pytest -v tests/test_k8s_manifests.py tests/test_system.py -k "not tc06"   # 16 uji manifest/SAN/port/DNS + TC01-TC05
-.\k8s\scripts\audit-manifests.ps1                                          # audit kredensial, RBAC & hardening
-```
-*(TC06 dapat dijalankan di kluster via `deploy.ps1` atau via Docker Compose dengan `pytest -v tests/test_system.py -k tc06`. Bukti eksekusi kluster nyata tersimpan di `docs/bukti_uas/20261215-113931_all/`.)*
-
-### B. Live Demo "Anti-Panik" & Perekam Bukti Otomatis (`demo-runner.ps1`)
-Skrip `demo-runner.ps1` mendukung menu interaktif maupun flag `-Step` dan otomatis menyimpan seluruh keluaran terminal ber-timestamp ke `docs/bukti_uas/`:
-
-```powershell
-# Mode menu interaktif
-.\k8s\scripts\demo-runner.ps1
-
-# Mode langsung per segmen (sesuai naskah video D4 berdurasi 9 menit)
-.\k8s\scripts\demo-runner.ps1 -Step status     # nodes, >=3 pods, svc, ingress, pvc
-.\k8s\scripts\demo-runner.ps1 -Step controls   # 5 kontrol keamanan wajib (RBAC, NP, Secret, hardening, audit)
-.\k8s\scripts\demo-runner.ps1 -Step tests      # audit-manifests, TC08 RBAC, TC07 NetworkPolicy, SHA-256 E2E
-.\k8s\scripts\demo-runner.ps1 -Step incident   # drill INC-01 (T0-T3), deteksi log/event, pemulihan & SHA-256
-.\k8s\scripts\demo-runner.ps1 -Step multisite  # bukti >=2 node, sebaran pod lintas node & validasi scope.txt
-.\k8s\scripts\demo-runner.ps1 -Step all        # jalankan seluruh rangkaian berurutan
-```
-
-### C. Pengemasan Arsip Final (`package-submission.ps1`)
-Skrip ini memeriksa kelengkapan D1–D5 + `scope.txt`, memblokir seluruh file rahasia/sampah (`*.key`, `.venv/`, `__pycache__/`, `.git/`, real Secrets, payload `data/*/files/*`), dan mengemas arsip ke `..\_SUBMISSION_FINAL\UAS_DCSM_<KP>_<Kelompok>.zip`:
-
-```powershell
-# Simulasi pemeriksaan kelengkapan & filter keamanan tanpa menulis ZIP
-.\scripts\package-submission.ps1 -KP A -Kelompok H-1 -DryRun
-
-# Kemas arsip final (tambahkan -Strict agar gagal jika ada PDF/MP4 yang belum diekspor)
+# Kemas arsip ZIP final UAS (membutuhkan file D1, D3, D4, dan D5 di folder deliverables/)
 .\scripts\package-submission.ps1 -KP A -Kelompok H-1 -Strict
 ```
 
----
+## Catatan Operasional & Solusi Kendala Umum
 
-## 14. Simulasi Insiden & Runbook
+- **Resolusi DNS gRPC (`GRPC_DNS_RESOLVER: "native"`):** Pada kluster IPv4-only, resolver default gRPC Python (`c-ares`) dapat memicu *timeout* 3 detik saat mencari record `AAAA` untuk nama pendek service. Nilai `GRPC_DNS_RESOLVER: "native"` telah ditetapkan pada `gateway-config` dan `storage-primary-config` di `k8s/20-configmaps.yaml` (menurunkan latensi koneksi dari sekitar `3011 ms` menjadi `4–38 ms`).
+- **Hak akses volume `Secret` non-root (`defaultMode: 0444`):** Kubernetes tidak menerapkan `fsGroup` pada volume `Secret`. Mode `0444` memastikan container UID `10001` dapat membaca sertifikat mTLS tanpa error izin akses.
+- **Rotasi `JWT_SECRET`:** Apabila `create-secrets.ps1` atau `deploy.ps1` dijalankan ulang pada kluster yang sudah berjalan, lakukan restart pod gateway agar kunci JWT terbaru dimuat dan menghindari error `Invalid JWT signature.`:
+  ```powershell
+  kubectl rollout restart deployment/gateway -n secure-storage
+  kubectl rollout status deployment/gateway -n secure-storage
+  ```
 
-Skenario wajib **INC-01: replikasi primary-backup terhenti**. Pemicu: `kubectl scale statefulset/storage-backup -n secure-storage --replicas=0`. Deteksi dari audit gateway (`"result": "ERROR"`), event, dan log pod; pemulihan dengan `--replicas=1`, lalu verifikasi SHA-256. Pada eksekusi kluster aktual (`docs/bukti_uas/20261215-113931_all/04_incident.log`), baseline `inc_before_20261215114010.txt` diuji dengan hasil `T0=11:40:10+07:00`, `T1=+34s`, `T2=+34s`, `T3=11:40:50+07:00` (`MTTR=+41s`), dan SHA-256 pasca-pemulihan terverifikasi **PASS**. Prosedur lengkap deteksi -> analisis -> penanggulangan -> pemulihan -> pelaporan, serta INC-02 (mismatch SHA-256) dan INC-03 (pod disusupi): [RUNBOOK_INSIDEN.md](docs/RUNBOOK_INSIDEN.md). Skrip drill: `k8s/scripts/incident-drill.ps1` (atau `demo-runner.ps1 -Step incident`). Draf laporan D3: [DRAFT_D3_INCIDENT_RESPONSE.md](deliverables/D3_Incident_Response_Report/DRAFT_D3_INCIDENT_RESPONSE.md).
+## Ringkasan Hasil Pengujian (`TC01`–`TC10`)
 
----
+Pengujian langsung dijalankan pada kluster Minikube `v1.37.0` + Calico CNI (`preflight-check.ps1`: 11 OK, 0 WARN, 0 FAIL):
 
-## 15. Generative AI Disclosure
+| ID | Skenario Pengujian | Metode / Skrip | Hasil Utama | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| TC01 | Upload & replikasi sinkron + SHA-256 | `tests/test_system.py` & uji E2E kluster | Hash file 65 B (`4D5B35...59EF9`) identik di Primary dan Backup | PASS |
+| TC02 | Penolakan Bell-LaPadula (*No Read Up*) | `tests/test_system.py` | Akses di atas clearance ditolak dan tercatat `DENY` di audit JSON | PASS |
+| TC03 | Deteksi tampering SHA-256 | `tests/test_system.py` | Mismatch memicu `DATA_LOSS` *fail-closed* tanpa failover ke Backup | PASS |
+| TC04 | Penolakan handshake mTLS tanpa cert sah | `tests/test_system.py` | Koneksi klien tanpa sertifikat valid ditolak | PASS |
+| TC05 | *Read failover* saat Primary mati | `tests/test_system.py` | Pembacaan beralih ke Backup (mode *degraded read-only*) | PASS |
+| TC06 | Kesiapan deployment Docker Compose (<180s) | `pytest -k tc06` | Build dan roundtrip E2E selesai dalam `16,06 detik` | PASS |
+| TC07 | Isolasi `NetworkPolicy` (Calico) | `test-tc07-networkpolicy.ps1` | 6/6 probe sesuai (`rogue` diblokir semua; `client` hanya ke `gateway:50051`) | PASS |
+| TC08 | RBAC *least privilege* | `test-tc08-rbac.ps1` | 22/22 asersi sesuai (0 akses `secrets`, 0 `ClusterRoleBinding`) | PASS |
+| TC09 | Audit manifest, Secret & hardening YAML | `test_k8s_manifests.py` & `audit-manifests.ps1` | 16/16 `pytest`, 9/9 audit manifest, 35/35 skema YAML v1.37 valid | PASS |
+| TC10 | Simulasi insiden `INC-01` & pemulihan | `incident-drill.ps1` | Terdeteksi (`MTTD=+34s`), pulih (`MTTR=+41s`), SHA-256 baseline cocok | PASS |
 
-Sesuai ketentuan Spesifikasi Project UAS (Bagian 10), penggunaan Generative AI wajib diungkapkan secara transparan dan dijaga **≤ 30%** dari keseluruhan proyek.
+**Metrik Drill Insiden `INC-01` (Penghentian `storage-backup`):**
+- Pemicu (`T0`): `kubectl scale statefulset/storage-backup --replicas=0` (upload saat outage gagal `UNAVAILABLE` dan di-rollback oleh Primary).
+- Deteksi (`T1`): `+34 detik` (entri audit JSON `result: "ERROR"` berkorelasi dengan event `SuccessfulDelete` dan `Killing pod/storage-backup-0`).
+- Pemulihan & Verifikasi (`T2`–`T3`): `MTTR = +41 detik`; upload baru berhasil direplikasi dan hash SHA-256 file baseline (`58E71F6683438E4028A611FD6F0DD1BCFEB9AB93E5262C4E7A7AEB559594D4D4`) tetap identik.
 
-| Bagian Proyek | Dibantu AI | Prompt Utama (Ringkas) | Peran & Validasi Tim |
-|---|---|---|---|
-| **Arsitektur & Kode Inti UTS** (`gateway/`, `storage/`, `client/`, `proto/`) | Tidak diubah pada tahap UAS (baseline UTS tim tanpa perubahan logika inti) | — | Desain, implementasi gRPC/mTLS/JWT/RBAC/BLP/SHA-256, dan verifikasi penuh oleh tim |
-| **Manifest Kubernetes & Perbaikan Runtime** (`k8s/*.yaml`, `scripts/generate_certs.py`, `tests/test_k8s_manifests.py`) | Asisten AI (draf awal & audit statik) | *"Susun manifest K8s dengan 5 kontrol keamanan wajib (RBAC least privilege, NetworkPolicy, Secret template, hardening securityContext, audit JSONL), audit bug defaultMode/write-path/SAN mTLS, dan pindah port uji ke 59070–59072."* | Review setiap manifest, uji `pytest` & `kubernetes-validate`, eksekusi deploy langsung di kluster |
-| **Otomasi Demo, Audit & Pengemasan** (`k8s/scripts/*.ps1`, `scripts/package-submission.ps1`) | Asisten AI (kerangka skrip PowerShell) | *"Buat skrip preflight-check, audit-manifests, demo-runner ber-timestamp ke docs/bukti_uas/, dan package-submission.ps1 yang memblokir file rahasia."* | Pengujian langsung di lingkungan lab, perekaman bukti video demo, dan verifikasi isi arsip ZIP |
-| **Draf Deliverables & Dokumentasi** (`deliverables/` D1–D5, `MATRIKS_UJI`, `scope.txt`, `README.md`) | Asisten AI (penyusunan struktur draf & generator PPTX) | *"Susun draf siap ekspor D1, D3, naskah video D4 <=10 menit, outline & generator slide D5 10 slide, serta rapikan matriks uji dan scope.txt."* | Pengisian data kluster nyata (T0–T3, IP lab, hasil TC06–TC10), penyuntingan akhir, ekspor PDF/MP4, dan presentasi |
-| **Konfirmasi Proporsi Penggunaan AI** | **25% (<= 30%, memenuhi batas maksimal spesifikasi UAS)** | — | Dikonfirmasi oleh Evan Anggie (`160421015`, Kelompok H-1, KP A) |
+## Daftar Deliverables UAS
+
+Seluruh berkas berikut dikemas dalam arsip `UAS_DCSM_A_H-1.zip` untuk pengumpulan LMS (selain akses repositori Git yang tetap dibuka selama masa penilaian):
+
+- **D1 — Design & Security Document:** Dokumen PDF maksimal 8 halaman (arsitektur Kubernetes, sequence diagram, 5 kontrol keamanan, threat model STRIDE, ringkasan hasil uji, dan AI Disclosure).
+- **D2 — Source Code, YAML & README:** Kode sumber aplikasi, manifest Kubernetes `k8s/*.yaml`, skrip build/deploy/uji, dan panduan ini.
+- **D3 — Incident Response Report:** Dokumen PDF maksimal 6 halaman (timeline `T0`–`T3`, bukti log audit & cluster events, analisis dampak CIA, runbook `INC-01`, dan rekomendasi).
+- **D4 — Video Demo:** Video MP4 maksimal 10 menit berisi demo langsung di kluster.
+- **D5 — Slide Presentasi:** Berkas PPTX atau PDF berjumlah 8–12 slide.
